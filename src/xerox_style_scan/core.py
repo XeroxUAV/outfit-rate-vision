@@ -54,10 +54,12 @@ class StyleResult(Criteria):
     style_name: str = Field(min_length=2, max_length=80)
     visible_items: list[str] = Field(max_length=12)
     best_features: list[str] = Field(max_length=3)
-    style_analysis_fa: str = Field(max_length=500)
-    compliment_fa: str = Field(max_length=240)
-    improvement_tip_fa: str = Field(max_length=240)
-    drone_joke_fa: str = Field(max_length=240)
+    appearance_description: str = Field(max_length=240)
+    clothing_description: str = Field(max_length=300)
+    style_analysis: str = Field(max_length=500)
+    compliment: str = Field(max_length=240)
+    improvement_tip: str = Field(max_length=240)
+    drone_joke: str = Field(max_length=240)
     confidence: float = Field(ge=0, le=1)
     final_score: int | None = None
 

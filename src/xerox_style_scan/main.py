@@ -13,6 +13,7 @@ from fastapi.staticfiles import StaticFiles
 from xerox_style_scan.camera.capture import Camera
 from xerox_style_scan.core import Config, GestureEvent, RecognitionInfo, State
 from xerox_style_scan.inference.llama_client import LocalVLM, ModelUnavailable
+from xerox_style_scan.localization import Language, text
 from xerox_style_scan.perception.gesture_detector import GestureDetector
 from xerox_style_scan.perception.image_quality import assess_image
 from xerox_style_scan.perception.state_machine import GestureStateMachine
@@ -42,20 +43,34 @@ def home() -> FileResponse:
 
 
 @app.get("/api/status")
-async def status() -> dict[str, object]:
-    model = await vlm.status()
+async def status(lang: Language = "fa") -> dict[str, object]:
+    model = await vlm.status(lang)
     return {
         "camera": camera.connected,
-        "camera_error": camera.error,
+        "camera_error": (
+            camera.error
+            if lang == "fa"
+            else ("Camera unavailable or busy." if not camera.connected else "")
+        ),
         "model": model,
         "gesture_ready": detector.recognizer is not None,
-        "gesture_error": detector.error,
-        "privacy": "تصاویر ذخیره نمی‌شوند و فقط به مدل محلی ارسال می‌شوند.",
+        "gesture_error": (
+            detector.error
+            if lang == "fa"
+            else (
+                "Gesture model is missing or failed to load." if detector.recognizer is None else ""
+            )
+        ),
+        "privacy": (
+            "تصاویر ذخیره نمی‌شوند و فقط به مدل محلی ارسال می‌شوند."
+            if lang == "fa"
+            else "Images are not saved and are processed only by the local model."
+        ),
     }
 
 
 @app.websocket("/ws")
-async def websocket(websocket: WebSocket) -> None:
+async def websocket(websocket: WebSocket, lang: Language = "fa") -> None:
     await websocket.accept()
     machine = GestureStateMachine(config.gesture_hold_seconds, config.gesture_grace_seconds)
     result_ready_until = 0.0
@@ -71,7 +86,7 @@ async def websocket(websocket: WebSocket) -> None:
                     result_ready_until = 0
                     await websocket.send_json(
                         GestureEvent(
-                            state=State.IDLE, progress=0, remaining=3, message="نفر بعدی، آماده‌ای؟"
+                            state=State.IDLE, progress=0, remaining=3, message=text("next", lang)
                         ).model_dump()
                     )
                 if analysis_task is not None and analysis_task.done() and result_ready_until == 0:
@@ -93,20 +108,20 @@ async def websocket(websocket: WebSocket) -> None:
                                 state=State.CAPTURE_PENDING,
                                 progress=1,
                                 remaining=0,
-                                message="عالیه! دستت رو پایین بیار تا استایلت رو بهتر بررسی کنیم.",
+                                message=text("capture", lang),
                             ).model_dump()
                         )
                         analysis_task = asyncio.create_task(
-                            _wait_capture_and_analyze(websocket, machine)
+                            _wait_capture_and_analyze(websocket, machine, lang)
                         )
                     else:
                         state = transition.state
                         msg = {
-                            State.IDLE: "جلوی دوربین بایست و کف دستت رو ۳ ثانیه باز نگه دار.",
-                            State.HAND_DETECTED: "کف دستت رو نگه دار!",
-                            State.HOLDING: "عالیه، همین‌طور نگه دار!",
-                            State.COOLDOWN: "اسکن شد؛ دستت رو پایین بیار تا نفر بعدی شروع کنه.",
-                        }.get(state, "آماده اسکن")
+                            State.IDLE: text("idle", lang),
+                            State.HAND_DETECTED: text("hand", lang),
+                            State.HOLDING: text("holding", lang),
+                            State.COOLDOWN: text("cooldown", lang),
+                        }.get(state, "Ready to scan." if lang == "en" else "آماده اسکن")
                         await websocket.send_json(
                             GestureEvent(
                                 state=state,
@@ -133,7 +148,15 @@ async def websocket(websocket: WebSocket) -> None:
                         state=State.ERROR,
                         progress=0,
                         remaining=3,
-                        message=camera.error or "در انتظار اتصال دوربین…",
+                        message=(
+                            camera.error
+                            if lang == "fa" and camera.error
+                            else (
+                                "Camera unavailable or busy."
+                                if lang == "en"
+                                else text("camera_wait", lang)
+                            )
+                        ),
                     ).model_dump()
                 )
             await asyncio.sleep(max(0.01, 1 / 12 - (time.monotonic() - tick)))
@@ -142,7 +165,9 @@ async def websocket(websocket: WebSocket) -> None:
             analysis_task.cancel()
 
 
-async def _wait_capture_and_analyze(websocket: WebSocket, machine: GestureStateMachine) -> bool:
+async def _wait_capture_and_analyze(
+    websocket: WebSocket, machine: GestureStateMachine, lang: Language
+) -> bool:
     # Wait for gesture release (grace window), then allow settling; pick latest sharp usable frame.
     deadline = time.monotonic() + 5.0
     while time.monotonic() < deadline:
@@ -156,24 +181,31 @@ async def _wait_capture_and_analyze(websocket: WebSocket, machine: GestureStateM
     await asyncio.sleep(0.65)
     frame = camera.latest()
     if frame is None:
-        await websocket.send_json({"state": State.ERROR, "message": "دوربین فریمی دریافت نکرد."})
+        await websocket.send_json(
+            {"state": State.ERROR, "message": text("camera_frame_error", lang)}
+        )
         return False
     quality = assess_image(frame.image)
     if not quality.acceptable:
-        await websocket.send_json({"state": State.ERROR, "message": quality.reason})
+        await websocket.send_json(
+            {
+                "state": State.ERROR,
+                "message": text("quality_error", lang) if lang == "en" else quality.reason,
+            }
+        )
         return False
     await websocket.send_json(
         GestureEvent(
-            state=State.ANALYZING, progress=0, remaining=0, message="در حال تحلیل محلی استایل…"
+            state=State.ANALYZING, progress=0, remaining=0, message=text("analyzing", lang)
         ).model_dump()
     )
     try:
         # Thread keeps the async loop and preview responsive while HTTP inference waits.
-        result = await vlm.analyze(frame.image)
+        result = await vlm.analyze(frame.image, lang)
         payload = {
             "state": State.RESULT_READY,
             "result": result.model_dump(),
-            "message": "اسکن کامل شد! آماده پرواز باش!",
+            "message": text("complete", lang),
         }
         await websocket.send_json(payload)
         return not result.needs_retake
@@ -185,7 +217,7 @@ async def _wait_capture_and_analyze(websocket: WebSocket, machine: GestureStateM
         await websocket.send_json(
             {
                 "state": State.ERROR,
-                "message": "تحلیل متوقف شد؛ دستت را پایین بیاور و دوباره تلاش کن.",
+                "message": text("generic_error", lang),
             }
         )
         return False
