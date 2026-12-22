@@ -1,0 +1,1 @@
+"""Xerox Style Scan kiosk."""
